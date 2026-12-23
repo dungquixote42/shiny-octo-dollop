@@ -8,6 +8,7 @@ import json
 import math
 import threading
 import unittest
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest import mock
@@ -46,7 +47,12 @@ def _make_animated_webp_b64(colors: list[tuple[int, int, int]], size: tuple[int,
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _make_mp4_b64(colors: list[tuple[int, int, int]], size: tuple[int, int] = (16, 16)) -> str:
+def _make_mp4_b64(
+    colors: list[tuple[int, int, int]],
+    size: tuple[int, int] = (16, 16),
+    include_audio: bool = False,
+    audio_sample_rate: int = 32000,
+) -> str:
     buf = io.BytesIO()
     with av.open(
         buf,
@@ -58,11 +64,22 @@ def _make_mp4_b64(colors: list[tuple[int, int, int]], size: tuple[int, int] = (1
         stream.width = size[0]
         stream.height = size[1]
         stream.pix_fmt = "yuv420p"
+        audio_stream = container.add_stream("aac", rate=audio_sample_rate) if include_audio else None
         for color in colors:
             arr = np.empty((size[1], size[0], 3), dtype=np.uint8)
             arr[:, :] = color
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             for packet in stream.encode(frame):
+                container.mux(packet)
+        if audio_stream is not None:
+            t = np.linspace(0.0, 0.25, audio_sample_rate // 4, endpoint=False, dtype=np.float32)
+            tone = 0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+            stereo = np.stack([tone, -tone], axis=0)
+            aframe = av.AudioFrame.from_ndarray(stereo, format="fltp", layout="stereo")
+            aframe.sample_rate = audio_sample_rate
+            for packet in audio_stream.encode(aframe):
+                container.mux(packet)
+            for packet in audio_stream.encode():
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
@@ -284,7 +301,7 @@ class TestSDServerNodes(unittest.TestCase):
         try:
             node = SDServerVideoGen()
             with mock.patch.object(sd_server.time, "sleep", return_value=None):
-                frames, actual_fps = node.generate(
+                frames, actual_fps, audio = node.generate(
                     server_url=base_url,
                     prompt="a walking cat",
                     negative_prompt="",
@@ -315,14 +332,122 @@ class TestSDServerNodes(unittest.TestCase):
         self.assertEqual(frames.shape, (3, 16, 16, 3))
         self.assertEqual(frames.dtype, torch.float32)
         self.assertEqual(actual_fps, 24.0)
+        self.assertIsNone(audio)
 
     def test_vid_gen_pyav_mp4(self) -> None:
         mp4_b64 = _make_mp4_b64([(255, 0, 0), (0, 255, 0), (0, 0, 255)], size=(16, 16))
-        frames = _decode_video_b64(mp4_b64, output_format="mp4")
+        frames, audio = _decode_video_b64(mp4_b64, output_format="mp4")
         self.assertEqual(frames.shape, (3, 16, 16, 3))
         self.assertEqual(frames.dtype, torch.float32)
         self.assertGreaterEqual(float(frames.min()), 0.0)
         self.assertLessEqual(float(frames.max()), 1.0)
+        self.assertIsNone(audio)
+
+    def test_vid_gen_pyav_mp4_with_audio(self) -> None:
+        mp4_b64 = _make_mp4_b64(
+            [(255, 0, 0), (0, 255, 0), (0, 0, 255)],
+            size=(16, 16),
+            include_audio=True,
+            audio_sample_rate=32000,
+        )
+        frames, audio = _decode_video_b64(mp4_b64, output_format="mp4")
+        self.assertEqual(frames.shape, (3, 16, 16, 3))
+        self.assertIsNotNone(audio)
+        assert audio is not None
+        self.assertEqual(audio["sample_rate"], 32000)
+        waveform = audio["waveform"]
+        self.assertEqual(waveform.ndim, 3)
+        self.assertEqual(waveform.shape[0], 1)
+        self.assertEqual(waveform.shape[1], 2)
+        self.assertGreater(waveform.shape[2], 0)
+        self.assertEqual(waveform.dtype, torch.float32)
+        self.assertGreater(float(waveform.abs().max()), 0.1)
+
+    def test_vid_gen_ref_video_and_audios(self) -> None:
+        state = _MockServerState()
+        state.submit_response = {
+            "id": "job_vid_ref",
+            "kind": "vid_gen",
+            "status": "queued",
+            "created": 1000,
+            "poll_url": "/sdcpp/v1/jobs/job_vid_ref",
+        }
+        webp_b64 = _make_animated_webp_b64([(10, 20, 30)], size=(16, 16))
+        state.poll_sequence = [
+            {
+                "id": "job_vid_ref",
+                "status": "completed",
+                "progress": {"stage": "encoding", "completed": 1, "total": 1},
+                "result": {
+                    "output_format": "webp",
+                    "mime_type": "image/webp",
+                    "fps": 24,
+                    "frame_count": 1,
+                    "b64_json": webp_b64,
+                },
+            }
+        ]
+
+        ref_video = torch.zeros((5, 8, 8, 4), dtype=torch.float32)
+        ref_video_audio = {
+            "waveform": torch.tensor([[[0.0, 0.5, -0.5, 1.0], [0.0, -1.0, 0.25, -0.25]]], dtype=torch.float32),
+            "sample_rate": 32000,
+        }
+        ref_audio = {
+            "waveform": torch.tensor([[[0.0, 1.0, -1.0]]], dtype=torch.float32),
+            "sample_rate": 16000,
+        }
+
+        server, base_url = _start_mock_server(state)
+        try:
+            node = SDServerVideoGen()
+            with mock.patch.object(sd_server.time, "sleep", return_value=None):
+                node.generate(
+                    server_url=base_url,
+                    prompt="ref video test",
+                    negative_prompt="",
+                    width=320,
+                    height=240,
+                    video_frames=22,
+                    fps=24,
+                    steps=10,
+                    cfg_scale=5.0,
+                    seed=7,
+                    sampler="default",
+                    scheduler="default",
+                    ref_video=ref_video,
+                    ref_video_audio=ref_video_audio,
+                    ref_audio=ref_audio,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        body = state.requests[0]["body"]
+        self.assertEqual(len(body["ref_videos"]), 1)
+        self.assertEqual(len(body["ref_videos"][0]), 5)
+        with Image.open(io.BytesIO(base64.b64decode(body["ref_videos"][0][0]))) as decoded_frame:
+            self.assertEqual(decoded_frame.mode, "RGB")
+
+        self.assertEqual(len(body["ref_video_audios"]), 1)
+        with wave.open(io.BytesIO(base64.b64decode(body["ref_video_audios"][0])), "rb") as wav_in:
+            self.assertEqual(wav_in.getnchannels(), 2)
+            self.assertEqual(wav_in.getsampwidth(), 2)
+            self.assertEqual(wav_in.getframerate(), 32000)
+            self.assertEqual(wav_in.getnframes(), 4)
+            samples = np.frombuffer(wav_in.readframes(4), dtype="<i2").reshape(4, 2)
+            self.assertEqual(int(samples[1, 0]), 16384)
+            self.assertEqual(int(samples[1, 1]), -32767)
+            self.assertEqual(int(samples[3, 0]), 32767)
+
+        self.assertEqual(len(body["ref_audios"]), 1)
+        with wave.open(io.BytesIO(base64.b64decode(body["ref_audios"][0])), "rb") as wav_in:
+            self.assertEqual(wav_in.getnchannels(), 1)
+            self.assertEqual(wav_in.getsampwidth(), 2)
+            self.assertEqual(wav_in.getframerate(), 16000)
+            self.assertEqual(wav_in.getnframes(), 3)
+            samples = np.frombuffer(wav_in.readframes(3), dtype="<i2")
+            self.assertEqual(samples.tolist(), [0, 32767, -32767])
 
     def test_job_failure_and_http_error(self) -> None:
         # Case 1: HTTP 503 submission error

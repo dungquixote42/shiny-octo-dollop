@@ -8,6 +8,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+import wave
 from typing import Any
 
 import numpy as np
@@ -216,6 +217,53 @@ def _encode_mask_tensor(mask: torch.Tensor) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _encode_audio_dict(audio: dict[str, Any]) -> str:
+    """Encode a ComfyUI AUDIO dict ({waveform, sample_rate}) into a PCM16 WAV base64 string."""
+    if not isinstance(audio, dict) or "waveform" not in audio or "sample_rate" not in audio:
+        raise ValueError("Expected AUDIO dict with 'waveform' and 'sample_rate' keys")
+
+    waveform = audio["waveform"]
+    if not isinstance(waveform, torch.Tensor):
+        raise ValueError(f"Expected AUDIO 'waveform' to be a torch.Tensor, got {type(waveform).__name__}")
+
+    sample_rate = int(audio["sample_rate"])
+    if sample_rate <= 0:
+        raise ValueError(f"Expected positive AUDIO 'sample_rate', got {sample_rate}")
+
+    if waveform.ndim == 3:
+        waveform = waveform[0]
+    elif waveform.ndim == 1:
+        waveform = waveform.unsqueeze(0)
+    if waveform.ndim != 2:
+        raise ValueError(f"Expected AUDIO waveform with 1, 2, or 3 dims, got shape {tuple(waveform.shape)}")
+
+    channels, num_samples = waveform.shape
+    if channels <= 0 or num_samples <= 0:
+        raise ValueError(f"AUDIO waveform must be non-empty, got shape {tuple(waveform.shape)}")
+
+    pcm16 = (
+        waveform.detach()
+        .cpu()
+        .to(torch.float32)
+        .clamp(-1.0, 1.0)
+        .mul(32767.0)
+        .round()
+        .to(torch.int16)
+        .transpose(0, 1)
+        .contiguous()
+        .numpy()
+        .astype("<i2", copy=False)
+    )
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm16.tobytes())
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _decode_images_b64(images_list: list[dict[str, Any]]) -> torch.Tensor:
     """Decode sdcpp API result.images entries into a ComfyUI IMAGE tensor [B, H, W, 3]."""
     if not images_list:
@@ -238,11 +286,12 @@ def _decode_images_b64(images_list: list[dict[str, Any]]) -> torch.Tensor:
     return torch.from_numpy(np.stack(arrays, axis=0))
 
 
-def _decode_video_b64(b64_data: str, output_format: str = "") -> torch.Tensor:
-    """Decode a base64-encoded video container from sd-server into [F, H, W, 3] float32."""
+def _decode_video_b64(b64_data: str, output_format: str = "") -> tuple[torch.Tensor, dict[str, Any] | None]:
+    """Decode a base64-encoded video container from sd-server into ([F, H, W, 3] float32, optional AUDIO dict)."""
     raw = base64.b64decode(b64_data)
     fmt = output_format.strip().lower()
     frames: list[np.ndarray] = []
+    audio: dict[str, Any] | None = None
 
     if fmt == "webp":
         with Image.open(io.BytesIO(raw)) as img:
@@ -253,13 +302,56 @@ def _decode_video_b64(b64_data: str, output_format: str = "") -> torch.Tensor:
             raise RuntimeError(
                 f"PyAV ('av') is required to decode sd-server video format {fmt or 'container'!r}"
             )
+        audio_chunks: list[np.ndarray] = []
+        audio_sample_rate = 0
         with av.open(io.BytesIO(raw)) as container:
-            for frame in container.decode(video=0):
-                frames.append(frame.to_ndarray(format="rgb24").astype(np.float32) / 255.0)
+            video_stream = container.streams.video[0] if container.streams.video else None
+            if video_stream is None:
+                raise RuntimeError("sd-server returned a video container with zero frames")
+            audio_stream = next((s for s in container.streams.audio if s.codec_context is not None), None)
+            streams = [video_stream]
+            resampler = None
+            if audio_stream is not None:
+                streams.append(audio_stream)
+                resampler = av.audio.resampler.AudioResampler(format="fltp")
+                if audio_stream.sample_rate:
+                    audio_sample_rate = int(audio_stream.sample_rate)
+
+            for packet in container.demux(*streams):
+                if packet.stream.type == "video":
+                    for frame in packet.decode():
+                        frames.append(frame.to_ndarray(format="rgb24").astype(np.float32) / 255.0)
+                elif packet.stream.type == "audio" and resampler is not None:
+                    for frame in packet.decode():
+                        for rframe in resampler.resample(frame):
+                            arr = rframe.to_ndarray()
+                            if arr.ndim == 1:
+                                arr = arr[np.newaxis, :]
+                            if arr.size > 0:
+                                audio_chunks.append(arr)
+                            if rframe.sample_rate:
+                                audio_sample_rate = int(rframe.sample_rate)
+
+            if resampler is not None:
+                for rframe in resampler.resample(None):
+                    arr = rframe.to_ndarray()
+                    if arr.ndim == 1:
+                        arr = arr[np.newaxis, :]
+                    if arr.size > 0:
+                        audio_chunks.append(arr)
+                    if rframe.sample_rate:
+                        audio_sample_rate = int(rframe.sample_rate)
+
+        if audio_chunks and audio_sample_rate > 0:
+            audio_data = np.concatenate(audio_chunks, axis=1)
+            audio = {
+                "waveform": torch.from_numpy(audio_data.astype(np.float32, copy=False)).unsqueeze(0),
+                "sample_rate": audio_sample_rate,
+            }
 
     if not frames:
         raise RuntimeError("sd-server returned a video container with zero frames")
-    return torch.from_numpy(np.stack(frames, axis=0))
+    return torch.from_numpy(np.stack(frames, axis=0)), audio
 
 
 def _submit_and_poll_job(
@@ -494,6 +586,9 @@ class SDServerVideoGen:
                 "init_image": ("IMAGE",),
                 "end_image": ("IMAGE",),
                 "ref_images": ("IMAGE",),
+                "ref_video": ("IMAGE",),
+                "ref_video_audio": ("AUDIO",),
+                "ref_audio": ("AUDIO",),
                 "control_frames": ("IMAGE",),
                 "strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "flow_shift": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 20.0, "step": 0.1}),
@@ -505,8 +600,8 @@ class SDServerVideoGen:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "FLOAT")
-    RETURN_NAMES = ("images", "fps")
+    RETURN_TYPES = ("IMAGE", "FLOAT", "AUDIO")
+    RETURN_NAMES = ("images", "fps", "audio")
     FUNCTION = "generate"
     CATEGORY = "sd.cpp"
 
@@ -533,6 +628,9 @@ class SDServerVideoGen:
         init_image: torch.Tensor | None = None,
         end_image: torch.Tensor | None = None,
         ref_images: torch.Tensor | None = None,
+        ref_video: torch.Tensor | None = None,
+        ref_video_audio: dict[str, Any] | None = None,
+        ref_audio: dict[str, Any] | None = None,
         control_frames: torch.Tensor | None = None,
         strength: float = 0.75,
         flow_shift: float = -1.0,
@@ -541,7 +639,7 @@ class SDServerVideoGen:
         preview: str = "none",
         api_key: str = "",
         extra_json: str = "",
-    ) -> tuple[torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, float, dict[str, Any] | None]:
         base_url = _normalize_base_url(server_url)
         payload: dict[str, Any] = {
             "prompt": prompt,
@@ -573,6 +671,12 @@ class SDServerVideoGen:
             payload["end_image"] = _encode_image_tensor(end_image, keep_alpha=False)[0]
         if ref_images is not None:
             payload["ref_images"] = _encode_image_tensor(ref_images, keep_alpha=True)
+        if ref_video is not None:
+            payload["ref_videos"] = [_encode_image_tensor(ref_video, keep_alpha=False)]
+        if ref_video_audio is not None:
+            payload["ref_video_audios"] = [_encode_audio_dict(ref_video_audio)]
+        if ref_audio is not None:
+            payload["ref_audios"] = [_encode_audio_dict(ref_audio)]
         if control_frames is not None:
             payload["control_frames"] = _encode_image_tensor(control_frames, keep_alpha=False)
 
@@ -586,9 +690,9 @@ class SDServerVideoGen:
             raise RuntimeError("sd-server video result is missing 'b64_json'")
 
         output_format = str(result.get("output_format") or "")
-        frames_tensor = _decode_video_b64(b64_data, output_format=output_format)
+        frames_tensor, audio = _decode_video_b64(b64_data, output_format=output_format)
         actual_fps = float(result.get("fps", fps))
-        return (frames_tensor, actual_fps)
+        return (frames_tensor, actual_fps, audio)
 
 
 SD_SERVER_NODE_CLASS_MAPPINGS = {

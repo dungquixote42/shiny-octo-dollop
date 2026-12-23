@@ -4,6 +4,10 @@ from .sd_server import (
     SD_SERVER_NODE_CLASS_MAPPINGS,
     SD_SERVER_NODE_DISPLAY_NAME_MAPPINGS,
 )
+from .video_batch import (
+    VIDEO_BATCH_NODE_CLASS_MAPPINGS,
+    VIDEO_BATCH_NODE_DISPLAY_NAME_MAPPINGS,
+)
 
 
 class Example:
@@ -118,10 +122,12 @@ class Example:
 NODE_CLASS_MAPPINGS = {
     "Example": Example,
     **SD_SERVER_NODE_CLASS_MAPPINGS,
+    **VIDEO_BATCH_NODE_CLASS_MAPPINGS,
 }
 
 # A dictionary that contains the friendly/humanly readable titles for the nodes
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Example": "Example Node",
     **SD_SERVER_NODE_DISPLAY_NAME_MAPPINGS,
+    **VIDEO_BATCH_NODE_DISPLAY_NAME_MAPPINGS,
 }
